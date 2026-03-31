@@ -78,30 +78,33 @@ class ActiveNodeClientIO(NodeClientIO):
         if self._input_event is not None:
             raise RuntimeError("request_input already pending for this node")
 
-        self._input_event = asyncio.Event()
+        event = asyncio.Event()
+        self._input_event = event
         self._input_result = None
-
-        if self._event_bus is not None:
-            await self._event_bus.emit_client_input_requested(
-                stream_id=self.node_id,
-                node_id=self.node_id,
-                prompt=prompt,
-                execution_id=self._execution_id or None,
-            )
 
         try:
-            if timeout is not None:
-                await asyncio.wait_for(self._input_event.wait(), timeout=timeout)
-            else:
-                await self._input_event.wait()
-        finally:
-            self._input_event = None
+            if self._event_bus is not None:
+                await self._event_bus.emit_client_input_requested(
+                    stream_id=self.node_id,
+                    node_id=self.node_id,
+                    prompt=prompt,
+                    execution_id=self._execution_id or None,
+                )
 
-        if self._input_result is None:
-            raise RuntimeError("input event was set but no input was provided")
-        result = self._input_result
-        self._input_result = None
-        return result
+            if timeout is not None:
+                await asyncio.wait_for(event.wait(), timeout=timeout)
+            else:
+                await event.wait()
+
+            result = self._input_result
+            if result is None:
+                raise RuntimeError("input event was set but no input was provided")
+            
+            self._input_result = None
+            return result
+        finally:
+            if self._input_event is event:
+                self._input_event = None
 
     async def provide_input(self, content: str) -> None:
         """Called externally to fulfill a pending request_input()."""

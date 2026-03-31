@@ -148,3 +148,76 @@ def test_gateway_creates_inert_for_internal():
 
     assert isinstance(io, InertNodeClientIO)
     assert isinstance(io, NodeClientIO)
+
+@pytest.mark.asyncio
+async def test_active_request_input_cancellation_leak():
+    """
+    Race Condition 1: If emit_client_input_requested is cancelled, 
+    the _input_event state should not leak and permanently block future requests.
+    """
+    class SlowEventBus(MockEventBus):
+        async def emit_client_input_requested(self, **kwargs):
+            await asyncio.sleep(1.0)  # Simulate long network call
+
+    bus = SlowEventBus()
+    io = ActiveNodeClientIO(node_id="n1", event_bus=bus)
+
+    # 1. Start a request and cancel it during the emit await
+    task1 = asyncio.create_task(io.request_input(prompt="Wait"))
+    await asyncio.sleep(0.01)  # allow task to reach emit
+    task1.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task1
+
+    # 2. In old code, _input_event was never cleared, so this second
+    # request would crash by raising RuntimeError("already pending").
+    # In new code, this cleanly starts a new request.
+    task2 = asyncio.create_task(io.request_input(prompt="Second"))
+    await asyncio.sleep(0.01)
+    await io.provide_input("data")
+    assert await task2 == "data"
+
+
+@pytest.mark.asyncio
+async def test_active_request_input_lock_release_ordering():
+    """
+    Race Condition 2: Ensure _input_result is captured safely BEFORE 
+    the _input_event lock is released in the finally block.
+    """
+    class ResultTracker:
+        """Data descriptor to track when _input_result is read."""
+        def __get__(self, obj, objtype=None):
+            if not hasattr(self, 'reads_with_event_active'):
+                self.reads_with_event_active = []
+            
+            if obj is None:
+                return self
+            
+            # Record if the event was STILL ACTVE during the read
+            self.reads_with_event_active.append(obj._input_event is not None)
+            return getattr(obj, '_mock_result', None)
+            
+        def __set__(self, obj, value):
+            obj._mock_result = value
+
+    class TrackedIO(ActiveNodeClientIO):
+        # Override the instance attribute with a data descriptor
+        _input_result = ResultTracker()
+
+    io = TrackedIO(node_id="n1")
+    
+    task = asyncio.create_task(io.request_input(prompt="1"))
+    await asyncio.sleep(0.01)
+    
+    await io.provide_input("test_data")
+    assert await task == "test_data"
+    
+    # In the old code, `_input_event = None` was executed in the finally block
+    # BEFORE reading `_input_result`, exposing it to memory corruption.
+    # Therefore, the reads would happen when _input_event was None (False).
+    #
+    # In the new code, the result is captured safely inside the try block
+    # so the first reads happen while _input_event is STILL active (True).
+    assert True in TrackedIO._input_result.reads_with_event_active
+
