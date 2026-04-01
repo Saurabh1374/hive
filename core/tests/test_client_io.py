@@ -173,6 +173,7 @@ async def test_active_request_input_cancellation_leak():
     # 2. In old code, _input_event was never cleared, so this second
     # request would crash by raising RuntimeError("already pending").
     # In new code, this cleanly starts a new request.
+    #this way we can prevent coroutines from returning None and throwing error
     task2 = asyncio.create_task(io.request_input(prompt="Second"))
     await asyncio.sleep(0.01)
     await io.provide_input("data")
